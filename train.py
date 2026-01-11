@@ -309,8 +309,7 @@ def train(
 
     # Model selection
     base_model: str = Input(
-        description="Base SDXL model to train on (use 'custom' with custom_model_url)",
-        choices=["pony", "illustrious", "noobai-eps", "noobai-vpred", "animagine", "sdxl", "custom"],
+        description="Base SDXL model: pony, illustrious, noobai-eps, noobai-vpred, animagine, sdxl, or custom (with custom_model_url)",
         default="illustrious"
     ),
     custom_model_url: str = Input(
@@ -324,9 +323,10 @@ def train(
 
     # Processing
     resolution: int = Input(
-        description="Training resolution: 512, 768, 1024, 1536, 2048",
-        choices=RESOLUTIONS,
-        default=1024
+        description="Training resolution (512, 768, 1024, 1536, or 2048)",
+        default=1024,
+        ge=512,
+        le=2048
     ),
     shuffle_tags: bool = Input(
         description="Shuffle caption tags during training (recommended for anime tags)",
@@ -379,8 +379,7 @@ def train(
         le=1e-3
     ),
     lr_scheduler: str = Input(
-        description="Learning rate scheduler",
-        choices=["constant", "cosine", "cosine_with_restarts", "polynomial", "rex"],
+        description="Learning rate scheduler: constant, cosine, cosine_with_restarts, polynomial, rex",
         default="cosine_with_restarts"
     ),
     lr_scheduler_num: int = Input(
@@ -416,8 +415,7 @@ def train(
 
     # Network structure
     lora_type: str = Input(
-        description="LoRA type (LoCon has more layers, good for styles)",
-        choices=["LoRA", "LoCon"],
+        description="LoRA type: LoRA or LoCon (LoCon has more layers, good for styles)",
         default="LoRA"
     ),
     network_dim: int = Input(
@@ -453,13 +451,11 @@ def train(
         le=16
     ),
     optimizer: str = Input(
-        description="Optimizer (Prodigy auto-adjusts LR and may train faster)",
-        choices=["AdamW8bit", "Prodigy", "DAdaptation", "AdamW", "Lion", "AdaFactor", "Came"],
+        description="Optimizer: AdamW8bit, Prodigy, DAdaptation, AdamW, Lion, AdaFactor, Came",
         default="AdamW8bit"
     ),
     precision: str = Input(
-        description="Training precision",
-        choices=["fp16", "bf16"],
+        description="Training precision: fp16 or bf16",
         default="fp16"
     ),
     cache_latents: bool = Input(
