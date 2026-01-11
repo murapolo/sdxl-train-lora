@@ -48,6 +48,7 @@ MODEL_URLS = {
     "illustrious": "https://huggingface.co/OnomaAIResearch/Illustrious-xl-early-release-v0/resolve/main/Illustrious-XL-v0.1.safetensors",
     "noobai-eps": "https://huggingface.co/Laxhar/noobai-XL-1.1/resolve/main/NoobAI-XL-v1.1.safetensors",
     "noobai-vpred": "https://huggingface.co/Laxhar/noobai-XL-Vpred-1.0/resolve/main/NoobAI-XL-Vpred-v1.0.safetensors",
+    "noobai": "https://huggingface.co/Laxhar/noobai-XL-Vpred-1.0/resolve/main/noobaiXLVpredv10_v10.safetensors",
     "animagine": "https://civitai.com/api/download/models/293564",
     "sdxl": "https://huggingface.co/stabilityai/stable-diffusion-xl-base-1.0/resolve/main/sd_xl_base_1.0.safetensors",
     "custom": None,  # Placeholder for custom URL
@@ -56,7 +57,15 @@ MODEL_URLS = {
 VAE_URL = "https://huggingface.co/stabilityai/sdxl-vae/resolve/main/sdxl_vae.safetensors"
 
 # V-Pred models
-VPRED_MODELS = ["noobai-vpred"]
+VPRED_MODELS = ["noobai-vpred", "noobai"]
+
+# V-Pred URL patterns (for auto-detection from custom URLs)
+VPRED_URL_PATTERNS = [
+    r"vpred",
+    r"v-pred",
+    r"v_pred",
+    r"noobai.*vpred",
+]
 
 # Supported resolutions
 RESOLUTIONS = [512, 768, 1024, 1536, 2048]
@@ -157,23 +166,27 @@ def create_training_config(
     network_module: str = "networks.lora",
     network_args: list = None,
     # Optimizer args
-    optimizer: str = "AdamW8bit",
+    optimizer: str = "Prodigy",
     optimizer_args: list = None,
-    lr_scheduler: str = "cosine_with_restarts",
+    lr_scheduler: str = "cosine",
     lr_scheduler_num_cycles: int = 3,
     lr_warmup_steps: int = 0,
     # Training args
     max_train_epochs: int = None,
     max_train_steps: int = None,
     train_batch_size: int = 4,
+    gradient_accumulation_steps: int = 1,
     resolution: int = 1024,
     mixed_precision: str = "fp16",
     cache_latents: bool = True,
     # Loss args
     min_snr_gamma: float = None,
-    ip_noise_gamma: float = None,
+    noise_offset: float = None,
     multinoise: bool = True,
     vpred: bool = False,
+    # Save args
+    save_every_n_epochs: int = 2,
+    save_last_n_epochs: int = 5,
 ) -> dict:
     """Create training configuration dict (TOML format)"""
 
@@ -214,10 +227,10 @@ def create_training_config(
             "max_token_length": 225,
             "sdpa": True,
             "min_snr_gamma": min_snr_gamma,
-            "ip_noise_gamma": ip_noise_gamma,
+            "noise_offset": noise_offset,
             "no_half_vae": True,
             "gradient_checkpointing": True,
-            "gradient_accumulation_steps": 1,
+            "gradient_accumulation_steps": gradient_accumulation_steps,
             "max_data_loader_n_workers": 1,
             "persistent_data_loader_workers": True,
             "mixed_precision": mixed_precision,
@@ -236,8 +249,8 @@ def create_training_config(
         "saving_arguments": {
             "save_precision": "fp16",
             "save_model_as": "safetensors",
-            "save_every_n_epochs": 1,
-            "save_last_n_epochs": 10,
+            "save_every_n_epochs": save_every_n_epochs,
+            "save_last_n_epochs": save_last_n_epochs,
             "output_name": output_name,
             "output_dir": str(output_dir),
             "logging_dir": str(output_dir / "logs"),
@@ -263,6 +276,7 @@ def create_dataset_config(
     shuffle_caption: bool,
     keep_tokens: int,
     caption_extension: str,
+    flip_aug: bool = False,
     class_tokens: str = None,
 ) -> dict:
     """Create dataset configuration dict (TOML format)"""
@@ -271,7 +285,7 @@ def create_dataset_config(
             "resolution": resolution,
             "shuffle_caption": shuffle_caption,
             "keep_tokens": keep_tokens,
-            "flip_aug": False,
+            "flip_aug": flip_aug,
             "caption_extension": caption_extension,
             "enable_bucket": True,
             "bucket_no_upscale": False,
@@ -293,6 +307,15 @@ def create_dataset_config(
     }
 
 
+def detect_vpred_from_url(url: str) -> bool:
+    """Auto-detect V-Pred model from URL patterns."""
+    url_lower = url.lower()
+    for pattern in VPRED_URL_PATTERNS:
+        if re.search(pattern, url_lower):
+            return True
+    return False
+
+
 # =============================================================================
 # Main Training Function
 # =============================================================================
@@ -309,7 +332,7 @@ def train(
 
     # Model selection
     base_model: str = Input(
-        description="Base SDXL model: pony, illustrious, noobai-eps, noobai-vpred, animagine, sdxl, or custom (with custom_model_url)",
+        description="Base SDXL model: pony, illustrious, noobai, noobai-eps, noobai-vpred, animagine, sdxl, or custom (with custom_model_url)",
         default="illustrious"
     ),
     custom_model_url: str = Input(
@@ -317,7 +340,7 @@ def train(
         default=""
     ),
     is_vpred: bool = Input(
-        description="Mark custom model as V-Prediction model",
+        description="Mark custom model as V-Prediction model (auto-detected from URL if not set)",
         default=False
     ),
 
@@ -329,8 +352,8 @@ def train(
         le=2048
     ),
     shuffle_tags: bool = Input(
-        description="Shuffle caption tags during training (recommended for anime tags)",
-        default=True
+        description="Shuffle caption tags during training (recommended for styles, not for characters)",
+        default=False
     ),
     keep_tokens: int = Input(
         description="Number of tokens to keep at start (for trigger word)",
@@ -338,13 +361,17 @@ def train(
         ge=0,
         le=10
     ),
+    flip_aug: bool = Input(
+        description="Enable horizontal flip augmentation (disable for asymmetric subjects like characters)",
+        default=False
+    ),
 
     # Training steps
     num_repeats: int = Input(
-        description="Dataset repeats (images * repeats should be ~100)",
-        default=2,
+        description="Dataset repeats per epoch. Target: image_count * repeats * epochs ~ 3500",
+        default=10,
         ge=1,
-        le=50
+        le=100
     ),
     epochs: int = Input(
         description="Number of training epochs",
@@ -356,31 +383,37 @@ def train(
         description="Max training steps (overrides epochs if set, 0 = use epochs)",
         default=0,
         ge=0,
-        le=10000
+        le=20000
     ),
     save_every_n_epochs: int = Input(
         description="Save checkpoint every N epochs",
-        default=1,
+        default=2,
+        ge=1,
+        le=50
+    ),
+    save_last_n_epochs: int = Input(
+        description="Keep only last N epoch checkpoints",
+        default=5,
         ge=1,
         le=50
     ),
 
     # Learning rates
     unet_lr: float = Input(
-        description="UNet learning rate",
-        default=3e-4,
+        description="UNet learning rate (1.0 for Prodigy/DAdaptation, 0.0005 for AdamW)",
+        default=1.0,
         ge=1e-6,
-        le=1e-2
+        le=10.0
     ),
     text_encoder_lr: float = Input(
         description="Text encoder learning rate (0 = train UNet only, recommended for styles)",
-        default=6e-5,
+        default=1.0,
         ge=0,
-        le=1e-3
+        le=10.0
     ),
     lr_scheduler: str = Input(
-        description="Learning rate scheduler: constant, cosine, cosine_with_restarts, polynomial, rex",
-        default="cosine_with_restarts"
+        description="Learning rate scheduler: constant, cosine, cosine_with_restarts, polynomial",
+        default="cosine"
     ),
     lr_scheduler_num: int = Input(
         description="LR scheduler cycles (for cosine_with_restarts) or power (for polynomial)",
@@ -397,16 +430,16 @@ def train(
 
     # Loss settings
     min_snr_gamma: float = Input(
-        description="Min SNR gamma (0 = disabled)",
-        default=8.0,
+        description="Min SNR gamma (0 = disabled, 5 recommended)",
+        default=5.0,
         ge=0,
         le=20
     ),
-    ip_noise_gamma: float = Input(
-        description="IP noise gamma (0 = disabled)",
-        default=0,
+    noise_offset: float = Input(
+        description="Noise offset for better contrast (0.05-0.1 recommended)",
+        default=0.1,
         ge=0,
-        le=0.2
+        le=0.5
     ),
     multinoise: bool = Input(
         description="Enable multinoise for better color balance",
@@ -415,30 +448,30 @@ def train(
 
     # Network structure
     lora_type: str = Input(
-        description="LoRA type: LoRA or LoCon (LoCon has more layers, good for styles)",
-        default="LoRA"
+        description="LoRA type: lora (characters/concepts) or locon (styles)",
+        default="lora"
     ),
     network_dim: int = Input(
-        description="Network dimension (8 for character, 16 for style)",
-        default=8,
+        description="Network dimension (16 for concepts, 32 for characters, 64 for styles)",
+        default=32,
         ge=1,
         le=128
     ),
     network_alpha: int = Input(
         description="Network alpha (usually half of network_dim)",
-        default=4,
+        default=16,
         ge=1,
         le=128
     ),
     conv_dim: int = Input(
-        description="Conv dimension for LoCon",
-        default=16,
+        description="Conv dimension for LoCon (styles)",
+        default=32,
         ge=1,
         le=128
     ),
     conv_alpha: int = Input(
         description="Conv alpha for LoCon",
-        default=8,
+        default=16,
         ge=1,
         le=128
     ),
@@ -450,9 +483,15 @@ def train(
         ge=1,
         le=16
     ),
+    gradient_accumulation_steps: int = Input(
+        description="Gradient accumulation steps (effective batch = batch_size * this)",
+        default=1,
+        ge=1,
+        le=8
+    ),
     optimizer: str = Input(
-        description="Optimizer: AdamW8bit, Prodigy, DAdaptation, AdamW, Lion, AdaFactor, Came",
-        default="AdamW8bit"
+        description="Optimizer: Prodigy (recommended), DAdaptation, AdamW8bit, AdamW, Lion",
+        default="Prodigy"
     ),
     precision: str = Input(
         description="Training precision: fp16 or bf16",
@@ -461,6 +500,12 @@ def train(
     cache_latents: bool = Input(
         description="Cache latents to disk (uses less memory but adds files)",
         default=True
+    ),
+    clip_skip: int = Input(
+        description="CLIP skip layers (1 for SDXL, 2 for some anime models)",
+        default=1,
+        ge=1,
+        le=4
     ),
 
 ) -> TrainingOutput:
@@ -533,17 +578,23 @@ def train(
 
     # Determine if vpred model
     vpred = base_model in VPRED_MODELS or is_vpred
+    # Auto-detect vpred from custom URL if not explicitly set
+    if base_model == "custom" and not is_vpred and custom_model_url:
+        vpred = detect_vpred_from_url(custom_model_url)
+        if vpred:
+            print(f"Auto-detected V-Pred model from URL")
 
-    # Handle Prodigy/DAdaptation optimizer adjustments
+    # Handle Prodigy/DAdaptation optimizer - they use their own LR
     actual_unet_lr = unet_lr
     actual_te_lr = text_encoder_lr
     actual_network_alpha = network_alpha
 
+    # For adaptive optimizers, use provided LRs directly (should be 1.0)
+    # The optimizer handles LR internally
     if optimizer in ["Prodigy", "DAdaptation", "DadaptAdam", "DadaptLion"]:
-        actual_unet_lr = 0.75
-        actual_te_lr = 0.75 if text_encoder_lr > 0 else 0
+        # These optimizers work best with alpha = dim
         actual_network_alpha = network_dim
-        print(f"Using {optimizer}: LR set to 0.75, alpha = dim")
+        print(f"Using {optimizer}: alpha = dim = {network_dim}")
 
     # Calculate steps
     steps_per_epoch = (stats['image_count'] * num_repeats) / batch_size
@@ -565,7 +616,7 @@ def train(
     # Network args for LoCon
     network_module = "networks.lora"
     network_args = None
-    if lora_type == "LoCon":
+    if lora_type.lower() == "locon":
         network_args = [f"conv_dim={conv_dim}", f"conv_alpha={conv_alpha}"]
         print(f"LoCon mode: conv_dim={conv_dim}, conv_alpha={conv_alpha}")
 
@@ -591,13 +642,16 @@ def train(
         max_train_epochs=max_epochs,
         max_train_steps=max_steps,
         train_batch_size=batch_size,
+        gradient_accumulation_steps=gradient_accumulation_steps,
         resolution=resolution,
         mixed_precision=precision,
         cache_latents=cache_latents,
         min_snr_gamma=min_snr_gamma if min_snr_gamma > 0 else None,
-        ip_noise_gamma=ip_noise_gamma if ip_noise_gamma > 0 else None,
+        noise_offset=noise_offset if noise_offset > 0 else None,
         multinoise=multinoise,
         vpred=vpred,
+        save_every_n_epochs=save_every_n_epochs,
+        save_last_n_epochs=save_last_n_epochs,
     )
 
     # Create dataset config
@@ -608,6 +662,7 @@ def train(
         shuffle_caption=shuffle_tags and stats['has_captions'],
         keep_tokens=keep_tokens,
         caption_extension=caption_extension,
+        flip_aug=flip_aug,
         class_tokens=trigger_word if not stats['has_captions'] else None,
     )
 
