@@ -1,0 +1,74 @@
+# Replicate Cog configuration for SDXL LoRA Trainer
+# Based on hollowstrawberry/kohya-colab Lora_Trainer_XL
+#
+# Build: cog build
+# Push:  cog push r8.im/your-username/sdxl-lora-trainer
+# Train: cog train -i input_images=@dataset.zip -i trigger_word="TOK"
+
+build:
+  gpu: true
+  cuda: "11.8"
+  python_version: "3.10"
+
+  system_packages:
+    - git
+    - aria2
+    - libgl1-mesa-glx
+    - libglib2.0-0
+
+  python_packages:
+    # Core ML
+    - torch==2.1.0
+    - torchvision==0.16.0
+    - torchaudio==2.1.0
+
+    # Diffusers ecosystem
+    - diffusers==0.25.0
+    - transformers==4.36.0
+    - accelerate==0.25.0
+    - safetensors==0.4.1
+
+    # Optimizers
+    - bitsandbytes==0.41.3
+    - prodigyopt==1.0
+    - lion-pytorch==0.1.2
+
+    # Training utilities
+    - xformers==0.0.23
+    - peft==0.7.1
+    - scipy>=1.11.0
+    - ftfy>=6.1.0
+
+    # Image processing
+    - Pillow>=10.0.0
+    - opencv-python>=4.8.0
+
+    # Config and utilities
+    - toml>=0.10.2
+    - pyyaml>=6.0
+    - tqdm>=4.65.0
+    - tensorboard>=2.14.0
+    - huggingface_hub>=0.19.0
+
+    # Logging
+    - wandb>=0.16.0
+
+  run:
+    # Clone kohya-ss sd-scripts for training
+    - git clone https://github.com/kohya-ss/sd-scripts /sd-scripts
+    - cd /sd-scripts && git checkout v0.8.5
+
+    # Install sd-scripts requirements
+    - pip install -e /sd-scripts
+
+    # Patch for truncated images
+    - sed -i 's/from PIL import Image/from PIL import Image, ImageFile\nImageFile.LOAD_TRUNCATED_IMAGES=True/g' /sd-scripts/library/train_util.py
+
+    # Create directories
+    - mkdir -p /weights /output /dataset
+
+# Training entry point
+train: "train.py:train"
+
+# Prediction entry point (for inference with trained LoRA)
+predict: "predict.py:Predictor"
